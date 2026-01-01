@@ -99,7 +99,7 @@ def _is_valid_decrypted_url(url: str) -> bool:
     return bool(re.match(pattern, url))
 
 def _decode_m3u8_mouflon_files(m3u8_text: str) -> str:
-    """Find '#EXT-X-MOUFLON:FILE:<b64>' lines and replace the next media reference 'media.mp4' with decoded filename."""
+    """Find '#EXT-X-MOUFLON:URI:<url>' (v2) lines and decode by reversing and decrypting the segment."""
     if "#EXT-X-MOUFLON" not in m3u8_text:
         return m3u8_text
     lines = m3u8_text.splitlines()
@@ -110,29 +110,36 @@ def _decode_m3u8_mouflon_files(m3u8_text: str) -> str:
     
     invalid_decryptions = 0
     for idx, line in enumerate(lines):
-        if line.startswith("#EXT-X-MOUFLON:FILE:"):
-            enc = line.split(":", 2)[-1].strip()
-            dec = _mouflon_decrypt_b64(enc, key)
-            # Find next non-empty line after the tag and replace 'media.mp4' if present
-            for j in range(idx + 1, min(len(lines), idx + 6)):
-                candidate = lines[j]
-                if candidate.strip() == "":
-                    continue
-                if "media.mp4" in candidate:
-                    new_candidate = candidate.replace("media.mp4", dec)
-                    # Validate the full constructed URL
-                    if not _is_valid_decrypted_url(new_candidate):
-                        logger.error(f"Invalid decrypted URL: {new_candidate}. Decode key may be wrong or outdated.")
-                        invalid_decryptions += 1
-                        continue  # Skip replacing this one
-                    if new_candidate != candidate:
-                        lines[j] = new_candidate
-                    break
+        # Handle v2: #EXT-X-MOUFLON:URI:<full_url_with_encrypted_segment>
+        if line.startswith("#EXT-X-MOUFLON:URI:"):
+            uri = line.split(":", 2)[-1].strip()
+            # Extract encrypted segment from URI pattern: .../{segnum}_{encrypted}_{timestamp}_...
+            match = re.search(r'_(\d+)_([^_]+)_(\d+)', uri)
+            if match:
+                encrypted_segment = match.group(2)
+                # Reverse the segment, then apply decryption
+                reversed_segment = encrypted_segment[::-1]
+                dec = _mouflon_decrypt_b64(reversed_segment, key)
+                if dec:
+                    # Replace encrypted segment in URI with decrypted value
+                    new_uri = uri.replace(f'_{encrypted_segment}_', f'_{dec}_')
+                    lines[idx] = f"#EXT-X-MOUFLON:URI:{new_uri}"
+                    # Find next non-empty line and replace 'media.mp4' if present
+                    for j in range(idx + 1, min(len(lines), idx + 6)):
+                        candidate = lines[j]
+                        if candidate.strip() == "":
+                            continue
+                        if "media.mp4" in candidate:
+                            lines[j] = new_uri
+                            break
+                else:
+                    invalid_decryptions += 1
     
     if invalid_decryptions > 0:
         logger.error(f"Decryption failed for {invalid_decryptions} segments. Check decode key in key.txt.")
         # If all decryptions fail, return original to avoid broken stream
-        if invalid_decryptions == len([l for l in lines if l.startswith("#EXT-X-MOUFLON:FILE:")]):
+        mouflon_count = len([l for l in lines if l.startswith("#EXT-X-MOUFLON:")])
+        if mouflon_count > 0 and invalid_decryptions == mouflon_count:
             logger.error("All decryptions invalid. Returning original m3u8.")
             return m3u8_text
     
@@ -151,14 +158,18 @@ def _extract_psch_and_pkey(m3u8_text):
     if not psch_lines:
         return '', ''
 
-    # Prefer the last 'v1' PSCH line if present
-    v1_lines = []
+    # Prefer the last 'v2' PSCH line if present
+    v2_lines = []
     for l in psch_lines:
         parts_tmp = l.split(':', 3)
-        if len(parts_tmp) > 2 and parts_tmp[2].lower().startswith('v1'):
-            v1_lines.append(l)
+        if len(parts_tmp) > 2 and parts_tmp[2].lower().startswith('v2'):
+            v2_lines.append(l)
 
-    selected_line = v1_lines[-1] if v1_lines else psch_lines[-1]
+    # Use the last v2 line if available, otherwise the last PSCH line
+    if v2_lines:
+        selected_line = v2_lines[-1]
+    else:
+        selected_line = psch_lines[-1]
     parts = selected_line.split(':', 3)
     version = parts[2].lower() if len(parts) > 2 else ''
     pkey = parts[3] if len(parts) > 3 else ''
@@ -442,11 +453,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 host, port = self.server.server_address # type: ignore
 
                 def _inject_and_proxy(abs_url: str) -> str:
-                    # no longer force playlistType=web
+                    # Always use v2 (reverse + decrypt algorithm)
                     pr = urllib.parse.urlsplit(abs_url)
                     q = urllib.parse.parse_qs(pr.query, keep_blank_values=True)
-                    if psch and 'psch' not in q:
-                        q['psch'] = [psch]
+                    q['psch'] = ['v2']
                     if pkey and 'pkey' not in q:
                         q['pkey'] = [pkey]
                     new_q = urllib.parse.urlencode({k: v[0] for k, v in q.items()})
