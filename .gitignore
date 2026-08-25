@@ -1,0 +1,7 @@
+*.patch
+*.log
+*.pem
+false/
+key.txt
+keys.txt
+scp.subdomain.conf
