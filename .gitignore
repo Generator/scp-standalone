@@ -1,7 +1,10 @@
+*.bak
+*.diff
 *.patch
 *.log
 *.pem
 false/
+__pycache__/
 key.txt
 keys.txt
 scp.subdomain.conf
