@@ -9,6 +9,7 @@ import hashlib
 import re
 import os
 import time
+import random
 
 # Record startup time for health/endpoints
 START_TIME = time.time()
@@ -41,12 +42,12 @@ FORWARD_HEADERS = {
 }
 
 # API Endpoints
-API_ENDPOINT_MODEL_WITH_ID = "https://stripchat.com/api/front/v2/models/{}/cam"
 API_ENDPOINT_USERID = "https://stripchat.com/api/front/users/user-ids/{}"
+API_ENDPOINT_MODELS_LIST = "https://stripchat.com/api/front/models/list"
 
-# M3U8 URL Template
-M3U8_BASE_URL = "https://edge-hls.doppiocdn.com/hls/{}/master/{}_auto.m3u8"
-M3U8_BESTONLY_URL = "https://edge-hls.doppiocdn.com/hls/{}/master/{}.m3u8"
+# Model status sets (mirror StreaMonitor's StripChat implementation)
+_PRIVATE_STATUSES = frozenset({"private", "groupShow", "p2p", "virtualPrivate", "p2pVoice"})
+_OFFLINE_STATUSES = frozenset({"off", "idle"})
 
 # Global flag for using best quality playlist
 _use_best = False
@@ -500,6 +501,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 psch, pkey = _extract_psch_and_pkey(text)
                 host, port = self.server.server_address # type: ignore
 
+                def _proxy_path(abs_url: str) -> str:
+                    # Keep an upstream file extension in the path so ffmpeg's
+                    # allowed_segment_extensions check accepts proxied URIs.
+                    path = urllib.parse.urlsplit(abs_url).path
+                    ext = os.path.splitext(path)[1].lower()
+                    if ext not in ('.m3u8', '.mp4', '.m4s', '.ts', '.m4a', '.aac'):
+                        ext = '.ts'
+                    base = os.path.basename(path)
+                    name = 'playlist' if ext == '.m3u8' else ('init' if '_init' in base else 'seg')
+                    return f'/{name}{ext}?url=' + urllib.parse.quote(abs_url, safe='')
+
                 def _inject_and_proxy(abs_url: str) -> str:
                     # Always use v2 (reverse + decrypt algorithm)
                     pr = urllib.parse.urlsplit(abs_url)
@@ -510,7 +522,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     new_q = urllib.parse.urlencode({k: v[0] for k, v in q.items()})
                     abs2 = urllib.parse.urlunsplit((pr.scheme, pr.netloc, pr.path, new_q, pr.fragment))
                     # Use relative URL so the client stays on the same domain (nginx handles TLS and routing)
-                    return '/?url=' + urllib.parse.quote(abs2, safe='')
+                    return _proxy_path(abs2)
 
                 def _rewrite_uri_attr(line: str) -> str:
                     m = re.search(r'URI=(?:"([^"]+)"|([^,]+))', line, flags=re.IGNORECASE)
@@ -706,6 +718,25 @@ def _resolve_user_id(username):
         logger.error(f"Failed to resolve model id for {username}: {e}")
         return None
 
+def _resolve_model_status(user_id):
+    """Return (status, is_online) using the bulk models endpoint (not Cloudflare-blocked)."""
+    try:
+        resp = _global_session.get(
+            API_ENDPOINT_MODELS_LIST,
+            params={"modelIds[]": user_id},
+            headers={"User-Agent": FORWARD_HEADERS["User-Agent"]},
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        models = (resp.json() or {}).get("models") or []
+        if not models:
+            return None, False
+        model = models[0]
+        return model.get("status"), bool(model.get("isOnline"))
+    except Exception as e:
+        logger.warning(f"Status lookup failed for model {user_id}: {e}")
+        return None, False
+
 def fetch_stream_url(username):
     """Fetch the M3U8 URL for the given username."""
     # Strip .m3u8 from username if present
@@ -720,39 +751,32 @@ def fetch_stream_url(username):
         else:
             del _username_m3u8_cache[username]  # Expired, remove
     
-    # The username based cam endpoint is gone, resolve the model id first
+    # The username based cam endpoint is gone and the cam payload no longer carries
+    # streamName, so resolve the numeric room id and build the playlist URL from it.
     user_id = _resolve_user_id(username)
     if not user_id:
         return None
 
-    api_url = API_ENDPOINT_MODEL_WITH_ID.format(user_id)
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-Requested-With": "XMLHttpRequest",
-        "Referer": f"https://www.stripchat.com/{username}",
-        "User-Agent": FORWARD_HEADERS["User-Agent"]
-    }
-    try:
-        resp = _global_session.get(api_url, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-        if not data or not data.get("cam") or not data.get("user"):
-            logger.error("Invalid API response or stream offline")
-            return None
-        user_data = data["user"]["user"]
-        if not user_data["isLive"] or user_data["status"] != "public":
-            logger.error(f"Stream offline or private (status: {user_data['status']})")
-            return None
-        stream_name = data["cam"]["streamName"]
-        # Choose URL template based on --best flag
-        url_template = M3U8_BESTONLY_URL if _use_best else M3U8_BASE_URL
-        m3u8_url = url_template.format(stream_name, stream_name)
-        # Cache the result
-        _username_m3u8_cache[username] = (now, m3u8_url)
-        return m3u8_url
-    except Exception as e:
-        logger.error(f"Failed to fetch stream URL for {username}: {e}")
+    status, is_online = _resolve_model_status(user_id)
+    if status in _OFFLINE_STATUSES:
+        logger.error(f"Stream offline (status: {status})")
         return None
+    if status in _PRIVATE_STATUSES:
+        logger.error(f"Stream private (status: {status})")
+        return None
+    if status == "public" and not is_online:
+        logger.error("Stream marked public but not online")
+        return None
+    if status is None:
+        logger.warning(f"Status unknown for {username}; trying stream URL anyway")
+
+    tld = random.choice(["com", "org", "net"])
+    suffix = "" if _use_best else "_auto"
+    m3u8_url = f"https://edge-hls.doppiocdn.{tld}/hls/{user_id}/master/{user_id}{suffix}.m3u8"
+
+    # Cache the result
+    _username_m3u8_cache[username] = (now, m3u8_url)
+    return m3u8_url
 
 def main():
     parser = argparse.ArgumentParser(description="Standalone HLS Proxy for Stripchat")
